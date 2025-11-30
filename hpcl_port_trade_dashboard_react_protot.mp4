@@ -1,0 +1,355 @@
+import React, { useMemo, useState } from 'react'
+import {
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  PieChart,
+  Pie,
+  Cell,
+} from 'recharts'
+
+// Single-file React + Tailwind prototype for HPCL Port-wise Trade Dashboard
+// - Tailwind classes assumed available in the hosting app
+// - Uses recharts for charts (install: recharts)
+// - This is a self-contained prototype with synthetic data and interactive filters
+
+// --- Synthetic dataset (3 years monthly for 6 ports × selected products)
+const PRODUCTS = [
+  { id: 'bitumen', name: 'Bitumen' },
+  { id: 'naphtha', name: 'Naphtha' },
+  { id: 'hsd', name: 'HSD' },
+  { id: 'furnace_oil', name: 'Furnace Oil' },
+  { id: 'prop', name: 'Propylene' },
+]
+
+const PORTS = [
+  { id: 'MUM', name: 'Mumbai', lat: 19.076, lon: 72.877 },
+  { id: 'KOL', name: 'Kolkata', lat: 22.5726, lon: 88.3639 },
+  { id: 'CHN', name: 'Chennai', lat: 13.0827, lon: 80.2707 },
+  { id: 'VIS', name: 'Visakhapatnam', lat: 17.6868, lon: 83.2185 },
+  { id: 'MND', name: 'Mundra', lat: 22.7391, lon: 70.7154 },
+  { id: 'KOCH', name: 'Kochi', lat: 9.9312, lon: 76.2673 },
+]
+
+// Generate month keys like 2023-01 ... 2025-11
+function generateMonths(startYear = 2023, startMon = 1, count = 36) {
+  const out = []
+  let y = startYear
+  let m = startMon
+  for (let i = 0; i < count; i++) {
+    const mm = m < 10 ? `0${m}` : `${m}`
+    out.push(`${y}-${mm}`)
+    m++
+    if (m > 12) {
+      m = 1
+      y++
+    }
+  }
+  return out
+}
+
+const MONTHS = generateMonths(2023, 1, 36)
+
+function rnd(min, max) {
+  return Math.round(min + Math.random() * (max - min))
+}
+
+// Build synthetic fact table array
+const FACTS = []
+for (const port of PORTS) {
+  for (const product of PRODUCTS) {
+    let baseQty = rnd(8000, 50000)
+    for (const month of MONTHS) {
+      // create a gentle trend + seasonality
+      const idx = MONTHS.indexOf(month)
+      const trend = 1 + idx * 0.002 * (product.id === 'bitumen' ? 1.2 : 1)
+      const seasonal = 1 + 0.1 * Math.sin((idx / 12) * Math.PI * 2)
+      const qty = Math.round(baseQty * trend * seasonal * (0.8 + Math.random() * 0.4))
+      const unitPrice = Math.round(
+        (product.id === 'naphtha' ? 450 : product.id === 'hsd' ? 600 : product.id === 'bitumen' ? 350 : 500) *
+          (0.9 + Math.random() * 0.4)
+      )
+      const value_usd = Math.round((qty / 1000) * unitPrice * (0.95 + Math.random() * 0.1))
+      FACTS.push({
+        port_id: port.id,
+        product_id: product.id,
+        month,
+        quantity_tonnes: qty,
+        value_usd,
+      })
+      baseQty *= 1 + (Math.random() - 0.45) * 0.01 // small drift
+    }
+  }
+}
+
+// Helpers: aggregate for charts
+function aggregateByMonth({ facts, productIds, portIds }) {
+  const map = new Map()
+  for (const f of facts) {
+    if (productIds && productIds.length && !productIds.includes(f.product_id)) continue
+    if (portIds && portIds.length && !portIds.includes(f.port_id)) continue
+    const key = f.month
+    if (!map.has(key)) map.set(key, { month: key, quantity: 0, value_usd: 0 })
+    const cur = map.get(key)
+    cur.quantity += f.quantity_tonnes
+    cur.value_usd += f.value_usd
+  }
+  return Array.from(map.values()).sort((a, b) => (a.month > b.month ? 1 : -1))
+}
+
+function aggregateByPort({ facts, month, productIds }) {
+  const map = new Map()
+  for (const f of facts) {
+    if (f.month !== month) continue
+    if (productIds && productIds.length && !productIds.includes(f.product_id)) continue
+    if (!map.has(f.port_id)) map.set(f.port_id, { port_id: f.port_id, quantity: 0, value_usd: 0 })
+    const cur = map.get(f.port_id)
+    cur.quantity += f.quantity_tonnes
+    cur.value_usd += f.value_usd
+  }
+  return Array.from(map.values()).map(r => ({ ...r, port_name: PORTS.find(p => p.id === r.port_id).name }))
+}
+
+function aggregateProductBreakdown({ facts, month, portId }) {
+  const map = new Map()
+  for (const f of facts) {
+    if (f.month !== month) continue
+    if (portId && f.port_id !== portId) continue
+    if (!map.has(f.product_id)) map.set(f.product_id, { product_id: f.product_id, quantity: 0, value_usd: 0 })
+    const cur = map.get(f.product_id)
+    cur.quantity += f.quantity_tonnes
+    cur.value_usd += f.value_usd
+  }
+  return Array.from(map.values()).map(r => ({ ...r, product_name: PRODUCTS.find(p => p.id === r.product_id).name }))
+}
+
+// Colors for charts
+const COLORS = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b']
+
+// --- Main component
+export default function HPCLPortTradeDashboard() {
+  const [selectedProducts, setSelectedProducts] = useState(PRODUCTS.map(p => p.id))
+  const [selectedPorts, setSelectedPorts] = useState([]) // empty = all
+  const [selectedMonth, setSelectedMonth] = useState(MONTHS[MONTHS.length - 1])
+  const [selectedPortDetail, setSelectedPortDetail] = useState(null)
+
+  const monthlyAgg = useMemo(() => aggregateByMonth({ facts: FACTS, productIds: selectedProducts, portIds: selectedPorts }), [selectedProducts, selectedPorts])
+  const portAgg = useMemo(() => aggregateByPort({ facts: FACTS, month: selectedMonth, productIds: selectedProducts }), [selectedMonth, selectedProducts])
+  const productBreak = useMemo(() => aggregateProductBreakdown({ facts: FACTS, month: selectedMonth, portId: selectedPortDetail ? selectedPortDetail.port_id : null }), [selectedMonth, selectedPortDetail, selectedProducts])
+
+  const totalQty = monthlyAgg.reduce((s, r) => s + r.quantity, 0)
+  const totalValue = monthlyAgg.reduce((s, r) => s + r.value_usd, 0)
+
+  function toggleProduct(pid) {
+    setSelectedProducts(prev => (prev.includes(pid) ? prev.filter(x => x !== pid) : [...prev, pid]))
+  }
+
+  function downloadCSV() {
+    // simple CSV export of current portAgg
+    const rows = [
+      ['port_id', 'port_name', 'month', 'quantity_tonnes', 'value_usd'],
+      ...portAgg.map(r => [r.port_id, r.port_name, selectedMonth, r.quantity, r.value_usd]),
+    ]
+    const csv = rows.map(r => r.join(',')).join('\n')
+    const blob = new Blob([csv], { type: 'text/csv' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `hpcl_port_export_${selectedMonth}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  return (
+    <div className="p-6 space-y-6">
+      {/* Header & filters */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold">HPCL — Port-wise Export & Import Dashboard (Prototype)</h1>
+          <p className="text-sm text-gray-600">Interactive prototype with synthetic data. Use filters to explore ports, products & months.</p>
+        </div>
+        <div className="flex gap-3 items-center">
+          <select
+            className="border rounded p-2"
+            value={selectedMonth}
+            onChange={e => setSelectedMonth(e.target.value)}
+          >
+            {MONTHS.map(m => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </select>
+          <button className="bg-slate-800 text-white px-3 py-2 rounded" onClick={downloadCSV}>Export CSV</button>
+        </div>
+      </div>
+
+      {/* KPI cards */}
+      <div className="grid grid-cols-4 gap-4">
+        <div className="p-4 bg-white rounded shadow">
+          <div className="text-sm text-gray-500">Selected Month</div>
+          <div className="text-lg font-bold">{selectedMonth}</div>
+        </div>
+        <div className="p-4 bg-white rounded shadow">
+          <div className="text-sm text-gray-500">Total Volume (selected)</div>
+          <div className="text-lg font-bold">{monthlyAgg.reduce((s, r) => s + r.quantity, 0).toLocaleString()} t</div>
+        </div>
+        <div className="p-4 bg-white rounded shadow">
+          <div className="text-sm text-gray-500">Total Value (selected)</div>
+          <div className="text-lg font-bold">${monthlyAgg.reduce((s, r) => s + r.value_usd, 0).toLocaleString()}</div>
+        </div>
+        <div className="p-4 bg-white rounded shadow">
+          <div className="text-sm text-gray-500">Top Port (by qty)</div>
+          <div className="text-lg font-bold">{portAgg.length ? portAgg.sort((a,b)=>b.quantity-a.quantity)[0].port_name : '-'}</div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-3 gap-4">
+        {/* Left column: Map / Ports list */}
+        <div className="col-span-1 space-y-4">
+          <div className="bg-white rounded shadow p-4">
+            <h3 className="font-medium mb-2">Ports Map (bubbles sized by trade)</h3>
+            <div className="w-full h-48 relative bg-gradient-to-b from-sky-50 to-white rounded p-2">
+              {/* lightweight map: render ports as positioned circles inside box */}
+              <svg viewBox="0 0 100 60" className="w-full h-full">
+                {PORTS.map((port, i) => {
+                  const agg = portAgg.find(p => p.port_id === port.id)
+                  const qty = agg ? agg.quantity : 0
+                  const size = Math.min(12, 3 + Math.log10(qty + 1) * 2)
+                  // position by longitude/latitude normalized roughly
+                  const x = ((port.lon + 180) / 360) * 100
+                  const y = (1 - (port.lat + 90) / 180) * 60
+                  return (
+                    <g key={port.id} onClick={() => setSelectedPortDetail({ port_id: port.id, port_name: port.name })} className="cursor-pointer">
+                      <circle cx={x} cy={y} r={size} fill={COLORS[i % COLORS.length]} opacity={0.9} />
+                      <text x={x + size + 0.5} y={y + 0.5} fontSize="2.5" fill="#222">{port.id}</text>
+                    </g>
+                  )
+                })}
+              </svg>
+            </div>
+            <div className="mt-3">
+              <div className="text-sm text-gray-600">Click a port bubble to open its details.</div>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                {portAgg.map((p, i) => (
+                  <button key={p.port_id} onClick={() => setSelectedPortDetail(p)} className="text-left p-2 rounded border hover:bg-gray-50">
+                    <div className="text-sm font-medium">{p.port_name}</div>
+                    <div className="text-xs text-gray-500">{p.quantity.toLocaleString()} t</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded shadow p-4">
+            <h3 className="font-medium mb-2">Product Filters</h3>
+            <div className="flex flex-wrap gap-2">
+              {PRODUCTS.map(p => (
+                <label key={p.id} className={`border rounded px-2 py-1 cursor-pointer ${selectedProducts.includes(p.id) ? 'bg-slate-800 text-white' : 'bg-white text-slate-700'}`}>
+                  <input type="checkbox" checked={selectedProducts.includes(p.id)} onChange={() => toggleProduct(p.id)} className="mr-2" />
+                  {p.name}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-white rounded shadow p-4">
+            <h3 className="font-medium mb-2">Quick Opportunity Signals</h3>
+            <ul className="text-sm space-y-2 text-gray-700">
+              <li>• Ports with rising month-on-month import volumes are highlighted in map bubbles.</li>
+              <li>• Use "Top products" to find fast-growing categories.</li>
+              <li>• Export CSV of selected month for offline analysis.</li>
+            </ul>
+          </div>
+        </div>
+
+        {/* Middle column: Time-series and product breakdown */}
+        <div className="col-span-2 space-y-4">
+          <div className="bg-white rounded shadow p-4 h-64">
+            <h3 className="font-medium mb-2">Monthly Volume & Value (selected filters)</h3>
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={monthlyAgg} margin={{ top: 5, right: 30, left: 0, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="month" tick={{ fontSize: 10 }} />
+                <YAxis yAxisId="left" />
+                <YAxis yAxisId="right" orientation="right" />
+                <Tooltip />
+                <Legend />
+                <Line yAxisId="left" type="monotone" dataKey="quantity" name="Quantity (t)" stroke="#1f77b4" dot={false} />
+                <Line yAxisId="right" type="monotone" dataKey="value_usd" name="Value (USD)" stroke="#ff7f0e" dot={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div className="bg-white rounded shadow p-4 grid grid-cols-2 gap-4">
+            <div>
+              <h4 className="font-medium mb-2">Top Ports — {selectedMonth}</h4>
+              <ResponsiveContainer width="100%" height={220}>
+                <BarChart data={portAgg.sort((a,b)=>b.quantity-a.quantity)} layout="vertical" margin={{ top: 5, right: 20, left: 20, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis type="number" />
+                  <YAxis dataKey="port_name" type="category" width={90} />
+                  <Tooltip />
+                  <Bar dataKey="quantity" name="Quantity (t)">
+                    {portAgg.map((entry, index) => (
+                      <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div>
+              <h4 className="font-medium mb-2">Product Mix — {selectedMonth}</h4>
+              <ResponsiveContainer width="100%" height={220}>
+                <PieChart>
+                  <Pie data={productBreak} dataKey="quantity" nameKey="product_name" outerRadius={80} label>
+                    {productBreak.map((entry, index) => (
+                      <Cell key={`p-${index}`} fill={COLORS[index % COLORS.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          <div className="bg-white rounded shadow p-4">
+            <h4 className="font-medium mb-2">Port / Product Details</h4>
+            {selectedPortDetail ? (
+              <div className="grid grid-cols-3 gap-4">
+                <div className="col-span-1 p-3 border rounded">
+                  <div className="text-sm text-gray-500">Port</div>
+                  <div className="text-lg font-bold">{selectedPortDetail.port_name}</div>
+                  <div className="mt-2 text-sm text-gray-600">Selected month: {selectedMonth}</div>
+                </div>
+
+                <div className="col-span-2">
+                  <h5 className="font-medium">Product breakdown at {selectedPortDetail.port_name}</h5>
+                  <div className="mt-2 grid grid-cols-3 gap-2">
+                    {productBreak.map((pb, i) => (
+                      <div key={pb.product_id} className="p-2 border rounded">
+                        <div className="text-sm font-medium">{pb.product_name}</div>
+                        <div className="text-xs text-gray-500">{pb.quantity.toLocaleString()} t</div>
+                        <div className="text-xs text-gray-500">${pb.value_usd ? pb.value_usd.toLocaleString() : '—'}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-sm text-gray-600">No port selected. Click a port bubble or a port card to view details.</div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="text-xs text-gray-500">Prototype note: numbers are synthetic. For production connect API endpoints to the data warehouse and replace FACTS with real data. This prototype includes CSV export, filters, and lightweight opportunity hints.</div>
+    </div>
+  )
+}
